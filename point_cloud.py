@@ -13,13 +13,13 @@ import open3d as o3d
 from pathlib import Path
 
 # 设置日志级别，隐藏INFO级别的日志
-logging.getLogger('sam3d_objects').setLevel(logging.WARNING)
+logging.getLogger('sam3d_objects').setLevel(logging.INFO)
 
 # 如果使用loguru，也设置其日志级别
 try:
     from loguru import logger
     logger.remove()
-    logger.add(sys.stderr, level="WARNING")
+    logger.add(sys.stderr, level="INFO")
 except ImportError:
     pass
 from typing import Dict, List, Any, Optional, Tuple
@@ -94,21 +94,19 @@ class PointCloudProcessor:
         Returns:
             有效的mask数据
         """
-        # 1. 加载和预处理点云
+        # 1. 加载和预处理点云（lidar_front坐标系）
         points = self.data_loader.load_point_cloud(timestamp)[:, :3]
         
-        # 2. 坐标变换
-        calib = self.geometry.get_calibration("lidar")
-        lidar_to_ego = self.geometry.to_matrix4x4(
-            calib["lidar2ego_rotation"], 
-            calib["lidar2ego_translation"]
-        )
+        # 2. 将点云从lidar_front转换到ego坐标系
+        # points_in_range和remove_ego_points需要在ego坐标系下执行
+        lidar_to_ego_rotation, lidar_to_ego_translation = self.geometry.get_lidar_to_ego_transform()
+        points_ego = self.geometry.transform_points(points, lidar_to_ego_rotation, lidar_to_ego_translation)
         
-        points_on_ego = self.geometry.to_homo_coord(points) @ lidar_to_ego.T
-        points_in_range = self.geometry.points_in_range(points_on_ego)
-        points_without_ego = self.geometry.remove_ego_points(points_in_range)
+        # 3. 在ego坐标系下进行范围筛选和去除ego点
+        points_in_range_ego = self.geometry.points_in_range(points_ego)
+        points_without_ego = self.geometry.remove_ego_points(points_in_range_ego)
         
-        # 3. 处理每个相机的数据
+        # 4. 处理每个相机的数据（点云保持在ego坐标系，projection方法会处理坐标转换）
         valid_masks: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
         
         for camera_name in self.config.camera_names:
@@ -118,7 +116,7 @@ class PointCloudProcessor:
             if camera_masks:
                 valid_masks[camera_name] = camera_masks
         
-        # 4. 如果有有效的mask，保存full_points（保持与原始实现一致）
+        # 5. 如果有有效的mask，保存full_points（保持与原始实现一致）
         if valid_masks:
             save_root_timestamp = self.config.root_dir / "dynamic_points" / timestamp
             ensure_directory(str(save_root_timestamp))
@@ -141,7 +139,7 @@ class PointCloudProcessor:
         Args:
             camera_name: 相机名称
             timestamp: 时间戳
-            points_without_ego: 预处理后的点云
+            points_without_ego: 预处理后的点云（ego坐标系）
             
         Returns:
             有效的mask数据
@@ -158,10 +156,13 @@ class PointCloudProcessor:
         
         # 获取相机标定
         cam_calib = self.geometry.get_calibration(camera_name)
-        camera_matrix = cam_calib.get("camera_intrinsic")
+        camera_matrix = cam_calib.get("camera_matrix")
         distortion_coeffs = cam_calib.get("distortion_coeffs")
-        camera_to_ego_rotation = cam_calib.get("cam2ego_rotation")
-        camera_to_ego_translation = cam_calib.get("cam2ego_translation")
+        lidar2cam_rotation = cam_calib.get("lidar2cam_rotation")
+        lidar2cam_translation = cam_calib.get("lidar2cam_translation")
+        camera_to_lidar = cam_calib.get("camera_to_lidar", np.eye(4))
+        camera_to_ego = cam_calib.get("camera_to_ego", np.eye(4))
+        is_fisheye = cam_calib.get("is_fisheye", True)
         
         # 投影点云到图像
         image_shape = np.array([image.shape[1], image.shape[0]])
@@ -170,11 +171,27 @@ class PointCloudProcessor:
             image_shape=image_shape,
             camera_matrix=camera_matrix,
             distortion_coeffs=distortion_coeffs,
-            camera_to_ego_rotation=camera_to_ego_rotation,
-            camera_to_ego_translation=camera_to_ego_translation,
-            lidar_to_ego_rotation=None,
-            lidar_to_ego_translation=None,
+            camera_to_ego=camera_to_ego,
         )
+        
+        # # 可视化投影点（在处理mask之前）
+        # if len(points2d) > 0:
+        #     vis_image = image.copy()
+        #     # 将RGB转换为BGR用于OpenCV绘制
+        #     vis_image = cv2.cvtColor(vis_image, cv2.COLOR_RGB2BGR)
+            
+        #     # 在图像上绘制投影点
+        #     for point in points2d:
+        #         x, y = int(point[0]), int(point[1])
+        #         # 绘制小圆点，绿色，半径2
+        #         cv2.circle(vis_image, (x, y), 2, (0, 255, 0), -1)
+            
+        #     # 保存可视化结果
+        #     vis_save_root = self.config.root_dir / "dynamic_points" / timestamp / camera_name
+        #     ensure_directory(str(vis_save_root))
+        #     vis_save_path = vis_save_root / "projection_visualization.png"
+        #     cv2.imwrite(str(vis_save_path), vis_image)
+        #     input("Press any key to continue...")
         
         valid_points = points_without_ego[valid_mask]
         valid_entries: List[Dict[str, Any]] = []
@@ -376,15 +393,19 @@ class PointCloudProcessor:
         
         # 获取相机标定
         cam_calib = self.geometry.get_calibration(camera_name)
-        camera_matrix = cam_calib.get("camera_intrinsic")
+        camera_matrix = cam_calib.get("camera_matrix")
         camera_to_ego_rotation = cam_calib.get("cam2ego_rotation")
         camera_to_ego_translation = cam_calib.get("cam2ego_translation")
+        camera_to_ego = cam_calib.get("camera_to_ego", np.eye(4))
+        distortion_coeffs = cam_calib.get("distortion_coeffs", None)
         
         # 保存标定信息
         calib_real = {
             "rotation": camera_to_ego_rotation,
             "translation": camera_to_ego_translation,
             "intrinsic": camera_matrix,
+            "camera_to_ego": camera_to_ego,
+            "distortion_coeffs": distortion_coeffs,
         }
         
         calib_dense = {

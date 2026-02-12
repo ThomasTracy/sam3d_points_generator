@@ -5,6 +5,7 @@
 """
 
 import json
+import yaml
 import numpy as np
 import cv2
 from pathlib import Path
@@ -39,8 +40,9 @@ class DataLoader:
         self.pose_data = load_json(str(pose_file))
         
         # 加载标定数据
-        calib_file = self.config.root_dir / "calibration" / "calibration.json"
-        self.calibrations = load_json(str(calib_file))
+        calib_file = self.config.root_dir / "calibration" / "lidar.yaml"
+        with open(str(calib_file), 'r') as f:
+            self.calibrations = yaml.safe_load(f)
         
         # 获取时间戳列表
         self.timestamps = self._get_timestamps()

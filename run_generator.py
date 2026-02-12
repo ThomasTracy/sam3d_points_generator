@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-动态点云生成器 - 重构版本
+动态点云生成器
 
 使用方法:
     python -m points_generator.run_generator [options]
@@ -35,7 +35,7 @@ from points_generator.main import main
 def parse_arguments():
     """解析命令行参数"""
     parser = argparse.ArgumentParser(
-        description="动态点云生成器 - 重构版本",
+        description="动态点云生成器",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例用法:
@@ -108,7 +108,7 @@ def main_entry():
                 return 1
         
         # 显示配置信息
-        print("动态点云生成器 - 重构版本")
+        print("动态点云生成器")
         print("="*50)
         print(f"输入目录: {', '.join(root_dirs)}")
         print(f"点云阈值: {args.threshold}")

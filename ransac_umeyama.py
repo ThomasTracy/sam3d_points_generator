@@ -44,7 +44,7 @@ def estimate_similarity_transform_ransac(
     A, B,
     max_iterations=3000,
     inlier_threshold=0.05,
-    min_inliers=10
+    min_inliers=50
 ):
     assert A.shape == B.shape
     N = A.shape[0]

@@ -38,53 +38,56 @@ def to_homo_coord(points):
         return np.hstack((points, np.ones((points.shape[0], 1))))
 
 def projection_real(points_3d, 
-                    image_shape=None,
-                    camera_matrix=None,
-                    distortion_coeffs=None,
-                    camera_to_ego_rotation=None,
-                    camera_to_ego_translation=None,
-                    lidar_to_ego_rotation=None,
-                    lidar_to_ego_translation=None):
+                    image_shape,
+                    camera_to_ego,
+                    camera_matrix,
+                    distortion_coeffs):
+        """
+        将ego坐标系点云投影到相机图像（支持鱼眼相机）
+        
+        Args:
+            points_3d: 点云 (N, 3或更多) - ego坐标系
+            image_shape: 图像尺寸 [width, height]
+            camera_to_ego: 相机到ego的4x4变换矩阵
+            camera_matrix: 相机内参矩阵
+            distortion_coeffs: 畸变系数（鱼眼为4个参数）
+            
+        Returns:
+            points_on_image: 投影后的2D点 (N, 2)
+            valid_mask: 有效点的mask (N,)
+        """
         points_3d = points_3d[:,:3]
-        points_homo = np.hstack((points_3d, np.ones((points_3d.shape[0], 1))))
-        if camera_to_ego_rotation is None:
-            camera_to_ego_rotation = np.eye(3)
-        if camera_to_ego_translation is None:
-            camera_to_ego_translation = np.zeros(3)
-        if lidar_to_ego_rotation is None:
-            lidar_to_ego_rotation = np.eye(3)
-        if lidar_to_ego_translation is None:
-            lidar_to_ego_translation = np.zeros(3)
+        points_homo = to_homo_coord(points_3d)
 
-        camera_to_ego = to_matrix4x4(camera_to_ego_rotation, camera_to_ego_translation)
-        lidar_to_ego = to_matrix4x4(lidar_to_ego_rotation, lidar_to_ego_translation)
-        ego_to_camera = np.linalg.inv(camera_to_ego)
-        ego_to_lidar = np.linalg.inv(lidar_to_ego)
+        points_cam_homo = points_homo @ np.linalg.inv(camera_to_ego).T
+        
+        points_cam = points_cam_homo[:, :3]
 
-        # lidar 坐标系到 camera 坐标系
-        transform = ego_to_camera @ lidar_to_ego
-        points_on_cam_coord = points_homo @ transform.T
+        # 投影到图像坐标系
+        if camera_matrix is None:
+            camera_matrix = np.eye(3)
 
-        # camera 坐标系 到 image 坐标系
-        points_xyz = points_on_cam_coord[:, :3]
-        if distortion_coeffs is not None:
-            points_on_image = cv2.projectPoints(
-                points_xyz,
-                np.eye(3),
-                np.zeros((3, 1)),
-                camera_matrix,
-                distortion_coeffs
-            )
-        else:
-            points_on_image = (camera_matrix @ points_xyz.T).T     # 通过相机内参将点云投影到成像平面
-        points_on_image[:,0] /= (points_on_image[:,2] + 1e-6)           # 通过深度缩放投影到像素平面
-        points_on_image[:,1] /= (points_on_image[:,2] + 1e-6)
+        # 转换为float64类型
+        points_cam_reshaped = points_cam.reshape(-1, 1, 3).astype(np.float64)
+        distortion_coeffs_fisheye = np.array(distortion_coeffs).reshape(4, 1).astype(np.float64)
+        camera_matrix_fisheye = camera_matrix.astype(np.float64)
+        
+        points_on_image, _ = cv2.fisheye.projectPoints(
+            points_cam_reshaped,
+            np.zeros(3),  # rvec
+            np.zeros(3),  # tvec
+            camera_matrix_fisheye,
+            distortion_coeffs_fisheye
+        )
+
+        # fisheye.projectPoints返回(N, 1, 2)，需要reshape为(N, 2)
+        points_on_image = points_on_image.reshape(-1, 2)
 
         # 筛选有效点，在相机前方，在图像内
+        valid_mask = points_cam[:,2] > 0
         if image_shape is not None:
-            valid_mask = (points_xyz[:,2] > 0) & \
-                        (points_on_image[:,0] > 0) & (points_on_image[:,0] < image_shape[0]) & \
-                        (points_on_image[:,1] > 0) & (points_on_image[:,1] < image_shape[1])
+            valid_mask &= (points_on_image[:,0] >= 0) & (points_on_image[:,0] < image_shape[0]) & \
+                          (points_on_image[:,1] >= 0) & (points_on_image[:,1] < image_shape[1])
             points_on_image = points_on_image[valid_mask]
         return points_on_image, valid_mask
 
@@ -187,30 +190,45 @@ def match_two_pointclouds(mapA, mapB, search_radius=1):
 
     return matches
 
-# 真实点云
+# 真实点云投影
 def projA(points, image_shape,
-          camera_to_ego_rotation,
-          camera_to_ego_translation,
-          camera_matrix):
-    distortion_coeffs = None
+            rotationA,
+            translationA,
+            intrinsicA,
+            distortion_coeffs=None):
+    """
+    投影真实点云（ego坐标系）到相机图像
+    
+    Args:
+        points: 点云 (N, 3) - ego坐标系
+        image_shape: 图像尺寸 (H, W)
+        rotationA: camera to ego rotation matrix
+        translationA: camera to ego translation vector
+        intrinsicA: 相机内参矩阵
+        distortion_coeffs: 畸变系数
+    """
     image_shape_ = np.zeros(2)
-    image_shape_[0], image_shape_[1] = image_shape[1], image_shape[0]
-    points_2d, valid_mask = projection_real(points, 
-                                            image_shape=image_shape_,
-                                            camera_matrix=camera_matrix,
-                                            distortion_coeffs=distortion_coeffs,
-                                            camera_to_ego_rotation=camera_to_ego_rotation,
-                                            camera_to_ego_translation=camera_to_ego_translation,
-                                            lidar_to_ego_rotation=None,
-                                            lidar_to_ego_translation=None)
-    camera_to_ego = to_matrix4x4(camera_to_ego_rotation, camera_to_ego_translation)
-    ego_to_camera = np.linalg.inv(camera_to_ego)
-    lidar_on_camera = to_homo_coord(points)
-    lidar_on_camera = lidar_on_camera @ ego_to_camera.T
-    points_real_valid = lidar_on_camera[valid_mask][:,:3]   # 此处返回的图像坐标系下的点云
+    image_shape_[0], image_shape_[1] = image_shape[1], image_shape[0]  # [width, height]
+
+    camera_to_ego = to_matrix4x4(rotationA, translationA)
+    
+    points_2d, valid_mask = projection_real(
+        points, 
+        image_shape_,
+        camera_to_ego,
+        intrinsicA,
+        distortion_coeffs,
+    )
+    
+    # 变换点云到相机坐标系
+    points_homo = to_homo_coord(points)
+    points_cam_homo = points_homo @ np.linalg.inv(camera_to_ego).T
+    points_cam = points_cam_homo[:, :3]
+    points_real_valid = points_cam[valid_mask][:,:3]  # 相机坐标系下的有效点
+    
     u = points_2d[:,0]
     v = points_2d[:,1]
-    Z = points_2d[:,2]
+    Z = points_real_valid[:,2]  # 使用相机坐标系下的深度
 
     return u, v, Z, points_real_valid, camera_to_ego
 
@@ -281,14 +299,24 @@ def align_two_point_clouds(image_shape,
 
 
     # 投影
+    intrinsicA = calib_dataA["intrinsic"]
     rotationA = calib_dataA["rotation"]
     translationA = calib_dataA["translation"]
-    intrinsicA = calib_dataA["intrinsic"]
-    uA, vA, dA, pointsA_valid, camra_to_ego = projA(pointsA, 
-                                                    image_shape,
-                                                    rotationA,
-                                                    translationA,
-                                                    intrinsicA)
+    distortion_coeffsA = calib_dataA.get("distortion_coeffs")
+    
+    camera_to_ego = calib_dataA.get("camera_to_ego")
+    if camera_to_ego is None:
+        camera_to_ego = np.eye(4)
+        print("警告: calib_dataA 中缺少 camera_to_ego，使用单位矩阵")
+    
+    uA, vA, dA, pointsA_valid, camera_to_ego = projA(
+        pointsA, 
+        image_shape,
+        rotationA,
+        translationA,
+        intrinsicA,
+        distortion_coeffs=distortion_coeffsA
+    )
     
     rotationB = calib_dataB["rotation"]
     translationB = calib_dataB["translation"]
@@ -368,7 +396,7 @@ def align_two_point_clouds(image_shape,
 
     # 将 cam3d object 的点从相机坐标系转换到ego坐标系
     pointsB_on_ego_homo = to_homo_coord(pointsB_in_A)
-    pointsB_on_ego = pointsB_on_ego_homo @ camra_to_ego.T
+    pointsB_on_ego = pointsB_on_ego_homo @ camera_to_ego.T
     pointsB_on_ego = pointsB_on_ego[:,:3]
 
     # 返回配准后的点云、原始点云和配准变换参数
@@ -377,7 +405,7 @@ def align_two_point_clouds(image_shape,
         "translation": t, 
         "scale": s,
         "inliers": inliers,
-        "cam_to_ego": camra_to_ego
+        "cam_to_ego": camera_to_ego
     }
 
     return pointsB_on_ego, pointsB_full, alignment_info

@@ -150,51 +150,107 @@ class GeometryHandler:
         translation_inv = -rotation_inv @ translation
         return rotation_inv, translation_inv
     
+    def get_lidar_to_ego_transform(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        获取lidar_front到ego坐标系的变换
+        
+        Returns:
+            (rotation, translation): 旋转矩阵(3x3)和平移向量(3,)
+        """
+        calibrations = self.data_loader.get_calibrations()
+        extrinsics = calibrations.get('extrinsic_transforms', {})
+        
+        # 获取变换链: lidar_front → imu_front → base(ego)
+        lidar_front_to_imu_front = np.array(extrinsics.get('lidar_front_to_imu_front', np.eye(4)))
+        imu_front_to_base = np.array(extrinsics.get('imu_front_to_base', np.eye(4)))
+        
+        # 组合变换
+        lidar_to_ego = imu_front_to_base @ lidar_front_to_imu_front
+        
+        rotation = lidar_to_ego[:3, :3]
+        translation = lidar_to_ego[:3, 3]
+        
+        return rotation, translation
+    
     def get_calibration(self, sensor_name: str) -> Dict[str, np.ndarray]:
         """
-        获取传感器标定参数
+        获取传感器标定参数（从lidar.yaml格式）
         
         Args:
-            sensor_name: 传感器名称
+            sensor_name: 传感器名称 (CAM_FRONT, CAM_LEFT, CAM_RIGHT, CAM_BACK)
             
         Returns:
             标定参数字典
         """
         calibrations = self.data_loader.get_calibrations()
         
-        if "lidar" in sensor_name.lower():
-            lidar_calib = calibrations.get("lidar", {})
-            lidar2ego = lidar_calib.get("lidar2ego", {})
-            
-            return {
-                "lidar2ego_rotation": np.array(lidar2ego.get("rotation", np.eye(3))),
-                "lidar2ego_translation": np.array(lidar2ego.get("translation", np.zeros(3))),
-            }
+        # 相机名称映射 (CAM_FRONT -> camera_front)
+        camera_name_mapping = {
+            'CAM_FRONT': 'camera_front',
+            'CAM_LEFT': 'camera_left',
+            'CAM_RIGHT': 'camera_right',
+            'CAM_BACK': 'camera_back'
+        }
         
-        if "cam" in sensor_name.lower():
-            cam_calib = calibrations.get(sensor_name, {})
-            
-            # 解析相机到ego的变换
-            cam2ego = cam_calib.get("cam2ego", {})
-            rotation_raw = cam2ego.get("rotation", np.eye(3))
-            translation_raw = cam2ego.get("translation", np.zeros(3))
-            
-            cam_rotation = self._parse_rotation(rotation_raw)
-            cam_translation = self._parse_translation(translation_raw)
-            
+        # 相机到lidar变换的映射
+        camera_to_lidar_mapping = {
+            'CAM_FRONT': 'camera_front_to_lidar_front',
+            'CAM_LEFT': 'camera_left_to_lidar_front',
+            'CAM_RIGHT': 'camera_right_to_lidar_front',
+            'CAM_BACK': 'camera_back_to_lidar_front'
+        }
+        
+        if "cam" in sensor_name.lower() or sensor_name.upper() in camera_name_mapping:
             # 获取相机内参
-            camera_intrinsic = np.array(cam_calib.get("camera_intrinsic", np.eye(3)))
+            camera_key = camera_name_mapping.get(sensor_name.upper(), sensor_name.lower())
+            intrinsics = calibrations.get('intrinsics', {})
+            camera_intrinsic = intrinsics.get(camera_key, {})
             
-            # 获取畸变系数
-            distortion_coeffs = cam_calib.get("distortion_coeffs")
-            if distortion_coeffs is not None:
-                distortion_coeffs = np.array(distortion_coeffs)
+            if not camera_intrinsic:
+                print(f"警告: 未找到相机 {sensor_name} 的内参信息")
+                return {}
+            
+            # 读取K和D（鱼眼相机畸变参数）
+            camera_matrix = np.array(camera_intrinsic.get('K', np.eye(3)))
+            distortion_coeffs = np.array(camera_intrinsic.get('D', [])).flatten()
+            
+            # 获取相机到lidar的变换（注意：这里的lidar是front lidar）
+            extrinsics = calibrations.get('extrinsic_transforms', {})
+            camera_to_lidar_key = camera_to_lidar_mapping.get(sensor_name.upper(), 
+                                                               f"{camera_key}_to_lidar_front")
+            camera_to_lidar = np.array(extrinsics.get(camera_to_lidar_key, np.eye(4)))
+            
+            # 计算 camera_to_ego 变换链: camera → lidar_front → imu_front → base(ego)
+            lidar_front_to_imu_front = np.array(extrinsics.get('lidar_front_to_imu_front', np.eye(4)))
+            imu_front_to_base = np.array(extrinsics.get('imu_front_to_base', np.eye(4)))
+            
+            # 组合变换: camera_to_ego = imu_front_to_base @ lidar_front_to_imu_front @ camera_to_lidar
+            lidar_front_to_ego = imu_front_to_base @ lidar_front_to_imu_front
+            camera_to_ego = imu_front_to_base @ lidar_front_to_imu_front @ camera_to_lidar
+            cam2ego_rotation = camera_to_ego[:3, :3]
+            cam2ego_translation = camera_to_ego[:3, 3]
+            
+            # 从4x4变换矩阵中提取旋转和平移
+            # 注意：这是camera到lidar的变换，需要求逆得到lidar到camera
+            lidar_to_camera = np.linalg.inv(camera_to_lidar)
+            rotation = lidar_to_camera[:3, :3]
+            translation = lidar_to_camera[:3, 3]
+            
+            # 检查是否是鱼眼相机
+            is_fisheye = len(distortion_coeffs) == 4
             
             return {
-                "cam2ego_rotation": cam_rotation,
-                "cam2ego_translation": cam_translation,
-                "camera_intrinsic": camera_intrinsic,
+                "camera_matrix": camera_matrix,
+                "camera_intrinsic": camera_matrix,  # 兼容旧代码
                 "distortion_coeffs": distortion_coeffs,
+                "lidar2cam_rotation": rotation,
+                "lidar2cam_translation": translation,
+                "camera_to_lidar": camera_to_lidar,  # 保留原始变换
+                "camera_to_ego": camera_to_ego,  # 4x4变换矩阵
+                "cam2ego_rotation": cam2ego_rotation,  # 兼容旧代码
+                "cam2ego_translation": cam2ego_translation,  # 兼容旧代码
+                "lidar_front_to_ego": lidar_front_to_ego,  # 4x4变换矩阵
+                "is_fisheye": is_fisheye,
             }
         
         return {}
@@ -249,7 +305,7 @@ class GeometryHandler:
             移除ego点后的点云
         """
         # ego车辆的大概范围
-        x_min, y_min, x_max, y_max = -1, -1, 3, 1
+        x_min, y_min, x_max, y_max = -1, -1, 1, 1
         mask = (
             (points[:, 0] >= x_min) & (points[:, 0] <= x_max) &
             (points[:, 1] >= y_min) & (points[:, 1] <= y_max)
@@ -293,98 +349,88 @@ class GeometryHandler:
         
         return in_mask
     
-    def projection(self,
-                   points_3d: np.ndarray,
-                   image_shape: Optional[np.ndarray] = None,
-                   camera_matrix: Optional[np.ndarray] = None,
-                   distortion_coeffs: Optional[np.ndarray] = None,
-                   camera_to_ego_rotation: Optional[np.ndarray] = None,
-                   camera_to_ego_translation: Optional[np.ndarray] = None,
-                   lidar_to_ego_rotation: Optional[np.ndarray] = None,
-                   lidar_to_ego_translation: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
+    def projection(self, points_3d, 
+                        image_shape=None,
+                        camera_matrix=None,
+                        distortion_coeffs=None,
+                        camera_to_ego=None):
         """
-        将3D点投影到图像平面
+        鱼眼相机投影方法
+        使用 cv2.fisheye 模块处理鱼眼相机的畸变模型
         
         Args:
-            points_3d: 3D点云 (N, 3)
+            points_3d: 3D点云 (N, 3) 或 (N, 4), ego坐标系下
             image_shape: 图像尺寸 [width, height]
-            camera_matrix: 相机内参矩阵
-            distortion_coeffs: 畸变系数
-            camera_to_ego_rotation: 相机到ego的旋转
-            camera_to_ego_translation: 相机到ego的平移
-            lidar_to_ego_rotation: lidar到ego的旋转
-            lidar_to_ego_translation: lidar到ego的平移
+            camera_matrix: 相机内参矩阵 (3, 3)
+            distortion_coeffs: 鱼眼相机畸变系数 (4,) [k1, k2, k3, k4]
+            camera_to_ego: 相机到ego的变换矩阵 (4, 4)
             
         Returns:
-            (投影点坐标, 有效点mask)
+            points_on_image: 投影后的2D点 (M, 2)
+            valid_mask: 有效点的mask (N,)
         """
-        if points_3d.size == 0:
-            return np.empty((0, 2)), np.empty(0, dtype=bool)
-        
-        # 确保是3D点
         points_3d = points_3d[:, :3]
         points_homo = np.hstack((points_3d, np.ones((points_3d.shape[0], 1))))
         
-        # 设置默认变换
-        if camera_to_ego_rotation is None:
-            camera_to_ego_rotation = np.eye(3)
-        if camera_to_ego_translation is None:
-            camera_to_ego_translation = np.zeros(3)
-        if lidar_to_ego_rotation is None:
-            lidar_to_ego_rotation = np.eye(3)
-        if lidar_to_ego_translation is None:
-            lidar_to_ego_translation = np.zeros(3)
+        # 处理默认参数
+        if camera_to_ego is None:
+            camera_to_ego = np.eye(4)
+
+        # 获取ego到lidar_front的变换
+        lidar_to_ego_rotation, lidar_to_ego_translation = self.get_lidar_to_ego_transform()
+        lidar_to_ego = np.eye(4)
+        lidar_to_ego[:3, :3] = lidar_to_ego_rotation
+        lidar_to_ego[:3, 3] = lidar_to_ego_translation
         
-        # 构造变换矩阵
-        camera_to_ego = self.to_matrix4x4(camera_to_ego_rotation, camera_to_ego_translation)
-        lidar_to_ego = self.to_matrix4x4(lidar_to_ego_rotation, lidar_to_ego_translation)
+        # ego到lidar_front: 求逆
+        ego_to_lidar = np.linalg.inv(lidar_to_ego)
         
-        # 计算总变换：lidar -> ego -> camera
+        # ego到camera: 求逆
         ego_to_camera = np.linalg.inv(camera_to_ego)
-        transform = ego_to_camera @ lidar_to_ego
         
-        # 变换到相机坐标系
-        points_on_cam_coord = points_homo @ transform.T
+        
+        # 应用变换: ego坐标系 -> camera坐标系
+        points_on_cam_coord = points_homo @ ego_to_camera.T
         points_xyz = points_on_cam_coord[:, :3]
-        
-        # 使用默认相机矩阵
-        if camera_matrix is None:
-            camera_matrix = np.eye(3)
-        
-        # 投影到图像平面
-        if distortion_coeffs is not None:
-            try:
-                points_on_image, _ = cv2.projectPoints(
-                    points_xyz, np.eye(3), np.zeros((3, 1)), 
-                    camera_matrix, distortion_coeffs
-                )
-                points_on_image = points_on_image.squeeze(axis=1)
-            except cv2.error as e:
-                print(f"警告：OpenCV投影失败: {e}，使用简单投影")
-                points_on_image = (camera_matrix @ points_xyz.T).T
-        else:
-            points_on_image = (camera_matrix @ points_xyz.T).T
-        
-        # 处理深度
-        depth = points_xyz[:, 2:3]
-        valid_depth_mask = depth.flatten() > 1e-3  # 至少1mm深度
-        
-        if distortion_coeffs is None:
-            # 透视除法
-            depth_safe = np.where(depth > 1e-3, depth, 1e-3)
-            points_on_image[:, 0:2] /= depth_safe
-        
-        # 筛选有效点
-        if image_shape is not None:
-            valid_mask = (
-                (points_xyz[:, 2] > 0) &  # 在相机前方
-                (points_on_image[:, 0] > 0) & (points_on_image[:, 0] < image_shape[0]) &  # x范围
-                (points_on_image[:, 1] > 0) & (points_on_image[:, 1] < image_shape[1])    # y范围
+
+        # 使用鱼眼相机模型投影
+        if distortion_coeffs is not None and len(distortion_coeffs) == 4:
+            # 鱼眼相机投影
+            # cv2.fisheye.projectPoints 需要输入 (N, 1, 3) 的点
+            points_xyz_reshaped = points_xyz.reshape(-1, 1, 3).astype(np.float64)
+            
+            # 鱼眼相机畸变系数需要 (4, 1) 的形状
+            distortion_coeffs_fisheye = np.array(distortion_coeffs).reshape(4, 1).astype(np.float64)
+            camera_matrix_fisheye = camera_matrix.astype(np.float64)
+            
+            # 使用 cv2.fisheye.projectPoints
+            projected, _ = cv2.fisheye.projectPoints(
+                points_xyz_reshaped,
+                np.zeros(3),  # rvec (旋转向量，这里为0因为点已经在相机坐标系)
+                np.zeros(3),  # tvec (平移向量，这里为0)
+                camera_matrix_fisheye,
+                distortion_coeffs_fisheye
             )
+            
+            # 转换输出形状 (N, 1, 2) -> (N, 2)
+            points_on_image = projected.reshape(-1, 2)
+        else:
+            # 无畸变或非鱼眼畸变，使用标准针孔模型
+            points_on_image = (camera_matrix @ points_xyz.T).T
+            points_on_image[:, 0] /= (points_on_image[:, 2] + 1e-6)
+            points_on_image[:, 1] /= (points_on_image[:, 2] + 1e-6)
+            points_on_image = points_on_image[:, :2]
+
+        # 筛选有效点，在相机前方，在图像内
+        if image_shape is not None:
+            valid_mask = (points_xyz[:, 2] > 0) & \
+                        (points_on_image[:, 0] >= 0) & (points_on_image[:, 0] < image_shape[0]) & \
+                        (points_on_image[:, 1] >= 0) & (points_on_image[:, 1] < image_shape[1])
             points_on_image = points_on_image[valid_mask]
         else:
-            valid_mask = np.ones(points_xyz.shape[0], dtype=bool)
-        
+            valid_mask = points_xyz[:, 2] > 0
+            points_on_image = points_on_image[valid_mask]
+
         return points_on_image, valid_mask
     
     @staticmethod

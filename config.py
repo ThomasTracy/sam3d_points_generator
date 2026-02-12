@@ -15,22 +15,17 @@ class Config:
     # 默认参数
     DEFAULT_THRESHOLD = 10
     DEFAULT_TRACK_MIN_VALID_MASKS = 1
-    DEFAULT_POINT_RANGE = [-10, -15, -1, 20, 15, 2]
+    DEFAULT_POINT_RANGE = [-8, -8, -1, 8, 8, 2]
     DEFAULT_VOXEL_SIZE = 0.1  # 体素降采样大小
     DEFAULT_DEBUG_MODE = False  # 默认非debug模式
     
-    # 相机名称
+    # 相机名称 - 四个鱼眼相机
     CAMERA_NAMES = [
-        "CAM_BACK",
-        "CAM_BACK_RIGHT",
-        "CAM_FRONT_LEFT", 
-        "CAM_BACK_LEFT",
         "CAM_FRONT",
-        "CAM_FRONT_RIGHT",
+        "CAM_LEFT",
+        "CAM_RIGHT",
+        "CAM_BACK",
     ]
-    # CAMERA_NAMES = [
-    #     "CAM_FRONT_LEFT"
-    # ]
     
     # 类别ID映射
     CATEGORY_ID_MAPPING = {
@@ -106,7 +101,7 @@ class Config:
         
         # 检查必需文件
         pose_file = self.root_dir / "pose" / "pose.json"
-        calib_file = self.root_dir / "calibration" / "calibration.json"
+        calib_file = self.root_dir / "calibration" / "lidar.yaml"
         
         if not pose_file.exists():
             raise FileNotFoundError(f"缺少必需的pose文件: {pose_file}")
